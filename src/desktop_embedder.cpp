@@ -6,6 +6,7 @@ namespace {
 struct DesktopHosts {
     HWND icons = nullptr;
     HWND wallpaper = nullptr;
+    DesktopStrategy strategy = DesktopStrategy::BottomFallback;
 };
 
 BOOL CALLBACK FindIconHost(HWND top_level, LPARAM value) {
@@ -17,6 +18,7 @@ BOOL CALLBACK FindIconHost(HWND top_level, LPARAM value) {
     auto& hosts = *reinterpret_cast<DesktopHosts*>(value);
     hosts.icons = top_level;
     hosts.wallpaper = wallpaper_host;
+    hosts.strategy = DesktopStrategy::DualWorkerW;
     return FALSE;
 }
 
@@ -30,6 +32,38 @@ DesktopHosts FindDesktopHosts() {
 
     DesktopHosts hosts;
     EnumWindows(FindIconHost, reinterpret_cast<LPARAM>(&hosts));
+    if (hosts.icons && hosts.wallpaper) {
+        return hosts;
+    }
+
+    // Strategy B: Windows 11 24H2+ (Build 26100+), SHELLDLL_DefView is directly inside Progman
+    HWND def_view = FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr);
+    if (def_view && IsWindowVisible(def_view)) {
+        hosts.icons = progman;
+        hosts.wallpaper = progman;
+        hosts.strategy = DesktopStrategy::ProgmanDirect;
+        return hosts;
+    }
+
+    // Strategy C: Check if any top-level window contains visible SHELLDLL_DefView
+    HWND lone_icon_top = nullptr;
+    EnumWindows([](HWND top, LPARAM lp) -> BOOL {
+        if (!IsWindowVisible(top)) return TRUE;
+        HWND view = FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr);
+        if (view && IsWindowVisible(view)) {
+            *reinterpret_cast<HWND*>(lp) = top;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&lone_icon_top));
+
+    if (lone_icon_top) {
+        hosts.icons = lone_icon_top;
+        hosts.wallpaper = lone_icon_top;
+        hosts.strategy = DesktopStrategy::ProgmanDirect;
+        return hosts;
+    }
+
     return hosts;
 }
 
@@ -42,7 +76,8 @@ bool SetExtendedStyle(HWND window, LONG_PTR style) {
 }  // namespace
 
 HWND DesktopEmbedder::FindDesktopHost() {
-    return FindDesktopHosts().wallpaper;
+    const DesktopHosts hosts = FindDesktopHosts();
+    return hosts.wallpaper ? hosts.wallpaper : hosts.icons;
 }
 
 bool DesktopEmbedder::is_embedded() const noexcept {
@@ -59,6 +94,7 @@ bool DesktopEmbedder::Detach(HWND window) {
     }
 
     desktop_host_ = nullptr;
+    strategy_ = DesktopStrategy::BottomFallback;
     original_extended_style_ = 0;
     is_embedded_ = false;
     return true;
@@ -67,11 +103,16 @@ bool DesktopEmbedder::Detach(HWND window) {
 bool DesktopEmbedder::Attach(HWND window) {
     if (!window) return false;
     const DesktopHosts hosts = FindDesktopHosts();
-    if (!hosts.icons || !hosts.wallpaper) return false;
+    if (!hosts.icons && !hosts.wallpaper) return false;
+
+    const HWND target_insert_after = (hosts.strategy == DesktopStrategy::ProgmanDirect)
+                                         ? HWND_BOTTOM
+                                         : hosts.wallpaper;
+    const HWND active_host = hosts.wallpaper ? hosts.wallpaper : hosts.icons;
 
     if (is_embedded_) {
-        if (desktop_host_ == hosts.wallpaper) {
-            return SetWindowPos(window, hosts.wallpaper, 0, 0, 0, 0,
+        if (desktop_host_ == active_host) {
+            return SetWindowPos(window, target_insert_after, 0, 0, 0, 0,
                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                                     SWP_SHOWWINDOW) != FALSE;
         }
@@ -80,7 +121,7 @@ bool DesktopEmbedder::Attach(HWND window) {
 
     const LONG_PTR extended_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     if (!SetExtendedStyle(window, extended_style | WS_EX_NOACTIVATE) ||
-        !SetWindowPos(window, hosts.wallpaper, 0, 0, 0, 0,
+        !SetWindowPos(window, target_insert_after, 0, 0, 0, 0,
                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                           SWP_SHOWWINDOW | SWP_FRAMECHANGED)) {
         SetExtendedStyle(window, extended_style);
@@ -91,7 +132,8 @@ bool DesktopEmbedder::Attach(HWND window) {
         SetFocus(nullptr);
         SetActiveWindow(nullptr);
     }
-    desktop_host_ = hosts.wallpaper;
+    desktop_host_ = active_host;
+    strategy_ = hosts.strategy;
     original_extended_style_ = extended_style;
     is_embedded_ = true;
     return true;

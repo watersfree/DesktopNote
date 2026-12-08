@@ -83,6 +83,8 @@ private:
     void* surface_bits_ = nullptr;
     int surface_width_ = 0;
     int surface_height_ = 0;
+    UINT surface_dpi_ = 0;
+    bool is_rendering_ = false;
 };
 
 }  // namespace desktopnote

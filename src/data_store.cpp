@@ -2,6 +2,9 @@
 
 #include "base64.h"
 #include "win_util.h"
+#ifndef JSON_NO_IO
+#define JSON_NO_IO
+#endif
 #include <nlohmann/json.hpp>
 
 #include <windows.h>
@@ -11,7 +14,6 @@
 #include <cctype>
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 #include <set>
 #include <stdexcept>
 
@@ -436,6 +438,37 @@ AppState DataStore::Load() {
                 } catch (...) {
                 }
             }
+            const auto backup2 = data_path_.wstring() + L".bak2";
+            if (std::filesystem::exists(backup2)) {
+                try {
+                    auto recovered = DeserializeAppState(ReadUtf8File(backup2));
+                    TryRepairPrimaryFile(data_path_, recovered);
+                    return recovered;
+                } catch (...) {
+                }
+            }
+            if (std::filesystem::exists(backup_directory_)) {
+                std::vector<std::filesystem::directory_entry> candidate_backups;
+                for (const auto& entry : std::filesystem::directory_iterator(backup_directory_)) {
+                    if (entry.is_regular_file() &&
+                        entry.path().extension() == L".json" &&
+                        !entry.path().filename().wstring().starts_with(L"data_corrupted_")) {
+                        candidate_backups.push_back(entry);
+                    }
+                }
+                std::sort(candidate_backups.begin(), candidate_backups.end(),
+                          [](const auto& left, const auto& right) {
+                              return left.path().filename() > right.path().filename();
+                          });
+                for (const auto& candidate : candidate_backups) {
+                    try {
+                        auto recovered = DeserializeAppState(ReadUtf8File(candidate.path()));
+                        TryRepairPrimaryFile(data_path_, recovered);
+                        return recovered;
+                    } catch (...) {
+                    }
+                }
+            }
         }
 
         AppState state = CreateDefaultState();
@@ -472,6 +505,10 @@ void DataStore::Save(const AppState& state, bool create_backup) {
 
     if (std::filesystem::exists(data_path_)) {
         const auto backup = data_path_.wstring() + L".bak";
+        const auto backup2 = data_path_.wstring() + L".bak2";
+        if (std::filesystem::exists(backup)) {
+            CopyFileW(backup.c_str(), backup2.c_str(), FALSE);
+        }
         if (!ReplaceFileW(data_path_.c_str(), temporary.c_str(), backup.c_str(),
                           REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
             const DWORD error = GetLastError();

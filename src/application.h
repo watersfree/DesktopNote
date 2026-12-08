@@ -58,6 +58,7 @@ private:
     std::vector<std::unique_ptr<NoteWindow>> windows_;
     NoteWindow* active_window_ = nullptr;
     ULONGLONG last_activity_tick_ = 0;
+    ULONGLONG first_dirty_tick_ = 0;
     bool tray_added_ = false;
     bool save_pending_ = false;
     bool save_error_reported_ = false;

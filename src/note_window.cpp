@@ -1,6 +1,7 @@
 #include "note_window.h"
 #include "resource.h"
 
+#include <dwmapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
 
@@ -25,9 +26,48 @@ constexpr UINT_PTR kAutoHideTimerId = 9102;
 constexpr UINT kAutoHideDelayMs = 350;
 constexpr UINT_PTR kToolbarHideTimerId = 9103;
 constexpr UINT kToolbarHideDelayMs = 250;
+constexpr UINT_PTR kDragFrameTimerId = 9104;
+constexpr UINT kRequestRenderMessage = WM_APP + 20;
+
+double HighResNowMs() noexcept {
+    static const double kMsPerTick = [] {
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq);
+        return freq.QuadPart > 0 ? (1000.0 / static_cast<double>(freq.QuadPart)) : 0.0;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<double>(now.QuadPart) * kMsPerTick;
+}
+
+double QueryDisplayFrameIntervalMs() noexcept {
+    DWM_TIMING_INFO timing{};
+    timing.cbSize = sizeof(timing);
+    if (SUCCEEDED(DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+        timing.rateRefresh.uiNumerator > 0 && timing.rateRefresh.uiDenominator > 0) {
+        const double ms = 1000.0 * static_cast<double>(timing.rateRefresh.uiDenominator) /
+                          static_cast<double>(timing.rateRefresh.uiNumerator);
+        return std::clamp(ms, 4.0, 16.67);
+    }
+    return 8.33;
+}
 constexpr double kEdgeSnapThresholdDip = 18.0;
 constexpr double kCollapsedTabSizeDip = 18.0;
 constexpr double kCollapsedTabLengthDip = 52.0;
+
+void ClampMovingRectToVirtualScreen(RECT& moving) {
+    const int v_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int v_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int v_width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int v_height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    const int width = moving.right - moving.left;
+    const int height = moving.bottom - moving.top;
+    constexpr LONG kMargin = 32;
+    moving.left = std::clamp<LONG>(moving.left, v_left - width + kMargin, v_left + v_width - kMargin);
+    moving.top = std::clamp<LONG>(moving.top, v_top, v_top + v_height - kMargin);
+    moving.right = moving.left + width;
+    moving.bottom = moving.top + height;
+}
 
 int DetectScreenEdge(const RECT& window_rect, const RECT& work_rect, UINT dpi) {
     const int threshold = DipToPixel(kEdgeSnapThresholdDip, dpi);
@@ -159,7 +199,9 @@ bool NoteWindow::Create() {
 
     desktop_embedder_ = std::make_unique<DesktopEmbedder>();
 
-    rich_edit_ = std::make_unique<RichEditHost>(window_, [this] { MarkTextDirty(); });
+    rich_edit_ = std::make_unique<RichEditHost>(
+        window_, [this] { MarkTextDirty(); }, [this] { RequestRender(); });
+    UpdateEditorBounds();
     if (!rich_edit_->Initialize(note_.appearance)) {
         LogDebug("RichEditHost::Initialize failed!");
         return false;
@@ -233,6 +275,16 @@ bool NoteWindow::Create() {
 void NoteWindow::Destroy() {
     if (destroying_) return;
     destroying_ = true;
+    drag_active_ = false;
+    drag_move_pending_ = false;
+    drag_timer_armed_ = false;
+    in_size_move_ = false;
+    if (window_) {
+        KillTimer(window_, kDragFrameTimerId);
+        if (GetCapture() == window_) {
+            ReleaseCapture();
+        }
+    }
     SyncNote();
     if (toolbar_) {
         toolbar_->Destroy();
@@ -278,22 +330,23 @@ void NoteWindow::Show(bool activate) {
     }
 
     if (activate && !note_.window.click_through && note_.window.mode != WindowMode::Desktop) {
-        HWND fg_window = GetForegroundWindow();
-        DWORD fg_thread = fg_window ? GetWindowThreadProcessId(fg_window, nullptr) : 0;
-        DWORD current_thread = GetCurrentThreadId();
-        if (fg_thread != 0 && fg_thread != current_thread) {
-            AttachThreadInput(current_thread, fg_thread, TRUE);
-            SetForegroundWindow(window_);
-            BringWindowToTop(window_);
-            SetActiveWindow(window_);
-            SetFocus(window_);
-            AttachThreadInput(current_thread, fg_thread, FALSE);
-        } else {
-            SetForegroundWindow(window_);
-            BringWindowToTop(window_);
-            SetActiveWindow(window_);
-            SetFocus(window_);
+        SetForegroundWindow(window_);
+        if (GetForegroundWindow() != window_) {
+            HWND fg_window = GetForegroundWindow();
+            DWORD fg_thread = fg_window ? GetWindowThreadProcessId(fg_window, nullptr) : 0;
+            DWORD current_thread = GetCurrentThreadId();
+            if (fg_thread != 0 && fg_thread != current_thread) {
+                const BOOL attached = AttachThreadInput(current_thread, fg_thread, TRUE);
+                SetForegroundWindow(window_);
+                BringWindowToTop(window_);
+                if (attached) {
+                    AttachThreadInput(current_thread, fg_thread, FALSE);
+                }
+            }
         }
+        BringWindowToTop(window_);
+        SetActiveWindow(window_);
+        SetFocus(window_);
     }
     Render();
     if (toolbar_) {
@@ -421,9 +474,160 @@ void NoteWindow::ClampToVisibleWorkArea() {
 }
 
 bool NoteWindow::Render() {
-    last_render_succeeded_ = renderer_ && window_ &&
-        renderer_->Render(window_, note_, rich_edit_.get(), is_collapsed_, collapsed_edge_);
+    if (destroying_ || !renderer_ || !window_) {
+        last_render_succeeded_ = false;
+        return false;
+    }
+    if (is_rendering_) {
+        render_pending_ = true;
+        return last_render_succeeded_;
+    }
+
+    render_pending_ = false;
+    is_rendering_ = true;
+    const bool succeeded = renderer_->Render(
+        window_, note_, rich_edit_.get(), is_collapsed_, collapsed_edge_);
+    is_rendering_ = false;
+    last_render_succeeded_ = succeeded;
+
+    if (render_pending_ && !destroying_ && window_) {
+        render_pending_ = false;
+        RequestRender();
+    }
     return last_render_succeeded_;
+}
+
+void NoteWindow::RequestRender() {
+    if (destroying_ || !window_) return;
+    if (is_rendering_) {
+        render_pending_ = true;
+        return;
+    }
+    if (!render_pending_) {
+        render_pending_ = true;
+        PostMessageW(window_, kRequestRenderMessage, 0, 0);
+    }
+}
+
+void NoteWindow::BeginWindowDrag() {
+    if (!window_ || destroying_ || is_collapsed_ || note_.window.locked ||
+        note_.window.click_through || note_.window.mode == WindowMode::Desktop ||
+        (desktop_embedder_ && desktop_embedder_->is_embedded())) {
+        return;
+    }
+    SetForegroundWindow(window_);
+    if (!GetCursorPos(&drag_start_cursor_) || !GetWindowRect(window_, &drag_start_note_rect_)) {
+        return;
+    }
+    drag_move_toolbar_ = toolbar_ && toolbar_->hwnd() && toolbar_->IsVisible() &&
+                         GetWindowRect(toolbar_->hwnd(), &drag_start_toolbar_rect_) != FALSE;
+    drag_last_note_x_ = drag_start_note_rect_.left;
+    drag_last_note_y_ = drag_start_note_rect_.top;
+    drag_frame_interval_ms_ = QueryDisplayFrameIntervalMs();
+    drag_last_commit_ms_ = 0.0;
+    drag_move_pending_ = false;
+    drag_timer_armed_ = false;
+    drag_active_ = true;
+    in_size_move_ = true;
+    KillTimer(window_, kAutoHideTimerId);
+    KillTimer(window_, kToolbarHideTimerId);
+    KillTimer(window_, kDragFrameTimerId);
+    SetCapture(window_);
+}
+
+void NoteWindow::UpdateWindowDrag(bool force_commit) {
+    if (!drag_active_ || !window_) return;
+    if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
+        EndWindowDrag();
+        return;
+    }
+
+    const double now = HighResNowMs();
+    if (!force_commit && drag_last_commit_ms_ > 0.0 &&
+        (now - drag_last_commit_ms_) < drag_frame_interval_ms_) {
+        drag_move_pending_ = true;
+        if (!drag_timer_armed_) {
+            const UINT delay = static_cast<UINT>(std::max(4.0, std::floor(drag_frame_interval_ms_)));
+            SetTimer(window_, kDragFrameTimerId, delay, nullptr);
+            drag_timer_armed_ = true;
+        }
+        return;
+    }
+
+    drag_move_pending_ = false;
+    if (drag_timer_armed_) {
+        KillTimer(window_, kDragFrameTimerId);
+        drag_timer_armed_ = false;
+    }
+    CommitWindowDragPosition();
+}
+
+void NoteWindow::CommitWindowDragPosition() {
+    if (!drag_active_ || !window_) return;
+    POINT cursor{};
+    if (!GetCursorPos(&cursor)) return;
+    const int dx = cursor.x - drag_start_cursor_.x;
+    const int dy = cursor.y - drag_start_cursor_.y;
+    RECT next_rect{
+        drag_start_note_rect_.left + dx,
+        drag_start_note_rect_.top + dy,
+        drag_start_note_rect_.right + dx,
+        drag_start_note_rect_.bottom + dy,
+    };
+    ClampMovingRectToVirtualScreen(next_rect);
+
+    if (next_rect.left == drag_last_note_x_ && next_rect.top == drag_last_note_y_) {
+        return;
+    }
+
+    const int applied_dx = next_rect.left - drag_start_note_rect_.left;
+    const int applied_dy = next_rect.top - drag_start_note_rect_.top;
+
+    POINT note_pos{next_rect.left, next_rect.top};
+    if (!UpdateLayeredWindow(window_, nullptr, &note_pos, nullptr, nullptr, nullptr, 0, nullptr, 0)) {
+        SetWindowPos(window_, nullptr, next_rect.left, next_rect.top, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (drag_move_toolbar_ && toolbar_ && toolbar_->hwnd()) {
+        SetWindowPos(toolbar_->hwnd(), nullptr,
+                     drag_start_toolbar_rect_.left + applied_dx,
+                     drag_start_toolbar_rect_.top + applied_dy, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    drag_last_note_x_ = next_rect.left;
+    drag_last_note_y_ = next_rect.top;
+    drag_last_commit_ms_ = HighResNowMs();
+}
+
+void NoteWindow::EndWindowDrag() {
+    if (!drag_active_) return;
+    if (drag_move_pending_) {
+        drag_move_pending_ = false;
+        CommitWindowDragPosition();
+    }
+    if (window_ && drag_timer_armed_) {
+        KillTimer(window_, kDragFrameTimerId);
+        drag_timer_armed_ = false;
+    }
+
+    drag_active_ = false;
+    in_size_move_ = false;
+    if (window_ && GetCapture() == window_) {
+        ReleaseCapture();
+    }
+    if (toolbar_ && !is_collapsed_) {
+        if (toolbar_->PositionToolbar()) {
+            UpdateEditorBounds();
+            Render();
+        }
+    }
+    UpdateWindowState();
+    MarkDirty();
+    if (note_.window.auto_hide && !is_collapsed_ && !note_.window.locked &&
+        note_.window.mode != WindowMode::Desktop) {
+        SetTimer(window_, kAutoHideTimerId, kAutoHideDelayMs, nullptr);
+    }
 }
 
 void NoteWindow::SetAutoHide(bool enabled) {
@@ -722,17 +926,7 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             if (desktop_embedder_ && desktop_embedder_->is_embedded()) return TRUE;
             auto* moving = reinterpret_cast<RECT*>(lparam);
             if (!moving) return TRUE;
-            const int v_left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            const int v_top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            const int v_width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            const int v_height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            const int width = moving->right - moving->left;
-            const int height = moving->bottom - moving->top;
-            constexpr LONG kMargin = 32;
-            moving->left = std::clamp<LONG>(moving->left, v_left - width + kMargin, v_left + v_width - kMargin);
-            moving->top = std::clamp<LONG>(moving->top, v_top, v_top + v_height - kMargin);
-            moving->right = moving->left + width;
-            moving->bottom = moving->top + height;
+            ClampMovingRectToVirtualScreen(*moving);
             return TRUE;
         }
         case WM_SIZING: {
@@ -803,6 +997,13 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             if (point.x >= client.right - edge) return HTRIGHT;
             return HTCLIENT;
         }
+        case WM_NCLBUTTONDOWN: {
+            if (wparam == HTCAPTION) {
+                BeginWindowDrag();
+                return 0;
+            }
+            break;
+        }
         case WM_NCMOUSEMOVE: {
             KillTimer(window_, kToolbarHideTimerId);
             if (toolbar_ && !toolbar_->IsVisible() && !is_collapsed_ &&
@@ -812,8 +1013,22 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             }
             break;
         }
+        case WM_ENTERSIZEMOVE: {
+            in_size_move_ = true;
+            KillTimer(window_, kAutoHideTimerId);
+            KillTimer(window_, kToolbarHideTimerId);
+            return 0;
+        }
         case WM_EXITSIZEMOVE: {
+            in_size_move_ = false;
+            if (toolbar_ && !is_collapsed_) {
+                if (toolbar_->PositionToolbar()) {
+                    UpdateEditorBounds();
+                    Render();
+                }
+            }
             UpdateWindowState();
+            MarkDirty();
             if (note_.window.auto_hide && !is_collapsed_ && !note_.window.locked &&
                 note_.window.mode != WindowMode::Desktop) {
                 SetTimer(window_, kAutoHideTimerId, kAutoHideDelayMs, nullptr);
@@ -821,6 +1036,10 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         case WM_SETCURSOR: {
+            if (drag_active_) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
             if (LOWORD(lparam) == HTCLIENT) {
                 POINT pt{};
                 GetCursorPos(&pt);
@@ -849,42 +1068,100 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             }
             return DefWindowProcW(window_, message, wparam, lparam);
         }
-        case WM_PAINT:
+        case kRequestRenderMessage:
+            render_pending_ = false;
             Render();
             return 0;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(window_, &ps);
+            EndPaint(window_, &ps);
+            Render();
+            return 0;
+        }
         case WM_ERASEBKGND:
             return 1;
         case WM_MOVE:
-            if (toolbar_ && toolbar_->PositionToolbar()) {
-                UpdateEditorBounds();
-                Render();
+            if (!drag_active_ && toolbar_ && !is_collapsed_) {
+                RECT current_rect{};
+                if (GetWindowRect(window_, &current_rect) &&
+                    toolbar_->PositionToolbarForRect(current_rect, in_size_move_)) {
+                    UpdateEditorBounds();
+                    Render();
+                }
             }
-            UpdateWindowState();
-            MarkDirty();
+            if (!in_size_move_) {
+                UpdateWindowState();
+                MarkDirty();
+            }
             break;
         case WM_SIZE:
             if (wparam != SIZE_MINIMIZED) {
                 UpdateEditorBounds();
-                if (toolbar_ && toolbar_->PositionToolbar()) {
+                if (toolbar_ && !is_collapsed_ && toolbar_->PositionToolbar()) {
                     UpdateEditorBounds();
                 }
                 Render();
-                UpdateWindowState();
-                MarkDirty();
+                if (!in_size_move_) {
+                    UpdateWindowState();
+                    MarkDirty();
+                }
             }
             return 0;
         case WM_DPICHANGED: {
             const auto* suggested = reinterpret_cast<RECT*>(lparam);
-            SetWindowPos(window_, nullptr, suggested->left, suggested->top,
-                         suggested->right - suggested->left, suggested->bottom - suggested->top,
-                         SWP_NOACTIVATE | SWP_NOZORDER);
+            if (suggested) {
+                SetWindowPos(window_, nullptr, suggested->left, suggested->top,
+                             suggested->right - suggested->left, suggested->bottom - suggested->top,
+                             SWP_NOACTIVATE | SWP_NOZORDER);
+                if (drag_active_) {
+                    GetCursorPos(&drag_start_cursor_);
+                    GetWindowRect(window_, &drag_start_note_rect_);
+                    drag_last_note_x_ = drag_start_note_rect_.left;
+                    drag_last_note_y_ = drag_start_note_rect_.top;
+                    if (toolbar_) {
+                        toolbar_->PositionToolbarForRect(drag_start_note_rect_, true);
+                        drag_move_toolbar_ =
+                            toolbar_->hwnd() && toolbar_->IsVisible() &&
+                            GetWindowRect(toolbar_->hwnd(), &drag_start_toolbar_rect_) != FALSE;
+                    }
+                }
+            }
             return 0;
         }
-        case WM_WINDOWPOSCHANGING: {
+        case WM_SYSCOMMAND: {
+            if (note_.window.mode == WindowMode::Desktop && (wparam & 0xFFF0) == SC_MINIMIZE) {
+                return 0;
+            }
+            return DefWindowProcW(window_, message, wparam, lparam);
+        }
+        case WM_MOUSEACTIVATE: {
             if (note_.window.mode == WindowMode::Desktop) {
-                auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
-                if (pos && (pos->flags & SWP_HIDEWINDOW)) {
-                    pos->flags &= ~SWP_HIDEWINDOW;
+                return MA_NOACTIVATE;
+            }
+            break;
+        }
+        case WM_WINDOWPOSCHANGING: {
+            auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
+            if (pos) {
+                if (note_.window.mode == WindowMode::Desktop) {
+                    if (pos->flags & SWP_HIDEWINDOW) {
+                        pos->flags &= ~SWP_HIDEWINDOW;
+                    }
+                    pos->flags |= SWP_NOZORDER;
+                }
+                if (!drag_active_ && toolbar_ && !is_collapsed_ &&
+                    !(pos->flags & SWP_NOMOVE) && !(pos->flags & SWP_HIDEWINDOW)) {
+                    RECT current_rect{};
+                    GetWindowRect(window_, &current_rect);
+                    const int next_w = (pos->flags & SWP_NOSIZE)
+                        ? (current_rect.right - current_rect.left)
+                        : pos->cx;
+                    const int next_h = (pos->flags & SWP_NOSIZE)
+                        ? (current_rect.bottom - current_rect.top)
+                        : pos->cy;
+                    const RECT next_rect{pos->x, pos->y, pos->x + next_w, pos->y + next_h};
+                    toolbar_->PositionToolbarForRect(next_rect, in_size_move_);
                 }
             }
             break;
@@ -988,7 +1265,9 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
                 return 0;
             }
 
-            SetForegroundWindow(window_);
+            if (note_.window.mode != WindowMode::Desktop) {
+                SetForegroundWindow(window_);
+            }
             SetFocus(window_);
 
             if (toolbar_ && toolbar_->IsVisible()) {
@@ -1004,6 +1283,10 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             break;
         }
         case WM_KEYDOWN: {
+            if (drag_active_ && wparam == VK_ESCAPE) {
+                EndWindowDrag();
+                return 0;
+            }
             const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             if (ctrl) {
                 if (wparam == 'N' || wparam == 'n') {
@@ -1028,6 +1311,10 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             break;
         }
         case WM_MOUSEMOVE: {
+            if (drag_active_) {
+                UpdateWindowDrag();
+                return 0;
+            }
             if (is_collapsed_) {
                 POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                 RECT client{};
@@ -1054,6 +1341,18 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             }
             break;
         }
+        case WM_LBUTTONUP:
+            if (drag_active_) {
+                EndWindowDrag();
+                return 0;
+            }
+            break;
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            if (drag_active_) {
+                EndWindowDrag();
+            }
+            return 0;
         case WM_MOUSELEAVE: {
             if (toolbar_ && !note_.appearance.toolbar_pinned) {
                 POINT pt{};
@@ -1084,8 +1383,16 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         }
         case WM_TIMER:
+            if (wparam == kDragFrameTimerId) {
+                KillTimer(window_, kDragFrameTimerId);
+                drag_timer_armed_ = false;
+                if (drag_active_ && drag_move_pending_) {
+                    UpdateWindowDrag(true);
+                }
+                return 0;
+            }
             if (wparam == RichEditHost::kCaretTimerId) {
-                if (rich_edit_) rich_edit_->ToggleCaretBlink();
+                if (!drag_active_ && rich_edit_) rich_edit_->ToggleCaretBlink();
                 return 0;
             }
             if (wparam == kToolbarHideTimerId) {
@@ -1121,7 +1428,13 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
                 }
                 return 0;
             }
-            break;
+            if (rich_edit_ && rich_edit_->HasTimer(wparam)) {
+                LRESULT res = 0;
+                if (rich_edit_->TryForwardMessage(message, wparam, lparam, &res)) {
+                    return res;
+                }
+            }
+            return DefWindowProcW(window_, message, wparam, lparam);
         case WM_MOUSEWHEEL:
             ScrollFromMouseWheel(wparam);
             return 0;
@@ -1130,6 +1443,9 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             return 0;
         case WM_DESTROY:
             return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(window_, GWLP_USERDATA, 0);
+            return DefWindowProcW(window_, message, wparam, lparam);
         default:
             break;
     }
@@ -1141,11 +1457,19 @@ LRESULT NoteWindow::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
             case WM_KEYUP: case WM_CHAR: case WM_DEADCHAR:
             case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_SYSCHAR:
             case WM_IME_STARTCOMPOSITION: case WM_IME_COMPOSITION: case WM_IME_ENDCOMPOSITION:
-            case WM_IME_SETCONTEXT: case WM_INPUTLANGCHANGE: case WM_TIMER:
+            case WM_IME_SETCONTEXT: case WM_IME_NOTIFY: case WM_IME_CHAR:
+            case WM_IME_REQUEST: case WM_IME_COMPOSITIONFULL: case WM_INPUTLANGCHANGE:
             case WM_VSCROLL: case WM_HSCROLL: {
-                const LRESULT res = rich_edit_->ForwardMessage(message, wparam, lparam);
-                Render();
-                return res;
+                LRESULT res = 0;
+                const bool handled = rich_edit_->TryForwardMessage(message, wparam, lparam, &res);
+                if (message != WM_IME_SETCONTEXT && message != WM_IME_NOTIFY &&
+                    message != WM_IME_REQUEST && message != WM_INPUTLANGCHANGE) {
+                    RequestRender();
+                }
+                if (handled) {
+                    return res;
+                }
+                return DefWindowProcW(window_, message, wparam, lparam);
             }
             default:
                 break;

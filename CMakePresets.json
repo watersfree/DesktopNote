@@ -25,6 +25,18 @@
       "cacheVariables": {
         "BUILD_TESTING": "ON"
       }
+    },
+    {
+      "name": "clang-release",
+      "displayName": "Clang + LLD x64 Standalone Release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/clang-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_RC_COMPILER": "llvm-windres",
+        "BUILD_TESTING": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -37,6 +49,10 @@
       "name": "msvc-release",
       "configurePreset": "msvc-release",
       "configuration": "Release"
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release"
     }
   ],
   "testPresets": [
@@ -50,6 +66,11 @@
       "name": "msvc-release",
       "configurePreset": "msvc-release",
       "configuration": "Release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "clang-release",
+      "configurePreset": "clang-release",
       "output": { "outputOnFailure": true }
     }
   ]

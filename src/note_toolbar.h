@@ -41,6 +41,7 @@ public:
     void Show();
     void Hide(bool force = false);
     bool PositionToolbar();
+    bool PositionToolbarForRect(const RECT& note_rect, bool lock_dock_side = false);
     int ReservedHeight() const;
     bool IsVisible() const;
     bool is_at_bottom() const noexcept { return at_bottom_; }
@@ -74,6 +75,9 @@ private:
     ScopedBrush toolbar_control_brush_;
     bool toolbar_visible_ = false;
     bool at_bottom_ = false;
+    int last_layout_width_ = 0;
+    int last_layout_height_ = 0;
+    UINT last_layout_dpi_ = 0;
 };
 
 }  // namespace desktopnote

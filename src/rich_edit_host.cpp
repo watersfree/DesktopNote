@@ -50,18 +50,36 @@ DWORD CALLBACK WriteStream(DWORD_PTR cookie, LPBYTE buffer, LONG count, LONG* co
 
 }  // namespace
 
-RichEditHost::RichEditHost(HWND window, std::function<void()> on_change)
-    : window_(window), on_change_(std::move(on_change)) {}
+RichEditHost::RichEditHost(HWND window, std::function<void()> on_change,
+                           std::function<void()> on_request_render)
+    : window_(window),
+      on_change_(std::move(on_change)),
+      on_request_render_(std::move(on_request_render)) {}
 
 RichEditHost::~RichEditHost() {
+    shutting_down_ = true;
+    if (window_) {
+        KillTimer(window_, kCaretTimerId);
+        for (const UINT_PTR timer_id : active_timers_) {
+            KillTimer(window_, timer_id);
+        }
+    }
+    active_timers_.clear();
     if (text_services_) {
         text_services_->OnTxUIDeactivate();
-        text_services_->OnTxInPlaceDeactivate();
+        if (in_place_active_) {
+            text_services_->OnTxInPlaceDeactivate();
+            in_place_active_ = false;
+        }
         text_services_->Release();
         text_services_ = nullptr;
     }
     if (text_unknown_) {
-        text_unknown_->Release();
+        if (shutdown_text_services_) {
+            shutdown_text_services_(text_unknown_);
+        } else {
+            text_unknown_->Release();
+        }
         text_unknown_ = nullptr;
     }
     if (rich_edit_module_) {
@@ -76,30 +94,30 @@ bool RichEditHost::Initialize(const Appearance& appearance) {
 
     const auto create_text_services = reinterpret_cast<PCreateTextServices>(
         GetProcAddress(rich_edit_module_, "CreateTextServices"));
+    shutdown_text_services_ = reinterpret_cast<PShutdownTextServices>(
+        GetProcAddress(rich_edit_module_, "ShutdownTextServices"));
     const auto iid_text_services2 = reinterpret_cast<const IID*>(
         GetProcAddress(rich_edit_module_, "IID_ITextServices2"));
-    const auto iid_text_services = reinterpret_cast<const IID*>(
-        GetProcAddress(rich_edit_module_, "IID_ITextServices"));
     iid_text_host_ = reinterpret_cast<const IID*>(GetProcAddress(rich_edit_module_, "IID_ITextHost"));
     iid_text_host2_ = reinterpret_cast<const IID*>(GetProcAddress(rich_edit_module_, "IID_ITextHost2"));
-    if (!create_text_services || (!iid_text_services2 && !iid_text_services) || !iid_text_host_ || !iid_text_host2_) {
+    if (!create_text_services || !iid_text_services2 || !iid_text_host_ || !iid_text_host2_) {
         return false;
     }
 
     UpdateDefaultFormats(appearance);
     if (FAILED(create_text_services(nullptr, this, &text_unknown_)) || !text_unknown_) return false;
-    const IID* target_iid = iid_text_services2 ? iid_text_services2 : iid_text_services;
-    if (!target_iid || FAILED(text_unknown_->QueryInterface(*target_iid, reinterpret_cast<void**>(&text_services_))) ||
+    if (FAILED(text_unknown_->QueryInterface(*iid_text_services2, reinterpret_cast<void**>(&text_services_))) ||
         !text_services_) {
         return false;
     }
 
     const DWORD mask = TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP |
-                       TXTBIT_SAVESELECTION | TXTBIT_ADVANCEDINPUT | TXTBIT_D2DDWRITE |
+                       TXTBIT_SAVESELECTION | TXTBIT_D2DDWRITE |
                        TXTBIT_D2DPIXELSNAPPED | TXTBIT_BACKSTYLECHANGE |
                        TXTBIT_CHARFORMATCHANGE | TXTBIT_PARAFORMATCHANGE;
     text_services_->OnTxPropertyBitsChange(mask, mask);
     text_services_->OnTxInPlaceActivate(&bounds_);
+    in_place_active_ = true;
     text_services_->OnTxUIActivate();
 
     font_color_ = appearance.font_color;
@@ -115,14 +133,21 @@ bool RichEditHost::Initialize(const Appearance& appearance) {
 
 void RichEditHost::SetBounds(const RECT& bounds) {
     bounds_ = bounds;
-    if (text_services_) {
-        text_services_->OnTxInPlaceActivate(&bounds_);
-        text_services_->OnTxPropertyBitsChange(TXTBIT_CLIENTRECTCHANGE, TXTBIT_CLIENTRECTCHANGE);
+    if (text_services_ && !shutting_down_) {
+        if (!in_place_active_) {
+            text_services_->OnTxInPlaceActivate(&bounds_);
+            in_place_active_ = true;
+        }
+        text_services_->OnTxPropertyBitsChange(
+            TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE,
+            TXTBIT_CLIENTRECTCHANGE | TXTBIT_EXTENTCHANGE);
     }
 }
 
 HRESULT RichEditHost::Draw(ID2D1RenderTarget* render_target) {
     if (!text_services_ || !render_target) return E_POINTER;
+    if (shutting_down_) return S_OK;
+    if (bounds_.right <= bounds_.left || bounds_.bottom <= bounds_.top) return S_OK;
     const RECTL bounds{bounds_.left, bounds_.top, bounds_.right, bounds_.bottom};
     const HRESULT hr = text_services_->TxDrawD2D(render_target, &bounds, nullptr, TXTVIEW_ACTIVE);
     const bool has_focus = (GetFocus() == window_);
@@ -143,26 +168,40 @@ HRESULT RichEditHost::Draw(ID2D1RenderTarget* render_target) {
     return hr;
 }
 
-LRESULT RichEditHost::ForwardMessage(UINT message, WPARAM wparam, LPARAM lparam) {
-    if (!text_services_) return 0;
+bool RichEditHost::TryForwardMessage(UINT message, WPARAM wparam, LPARAM lparam, LRESULT* out_result) {
+    if (out_result) *out_result = 0;
+    if (!text_services_ || shutting_down_) return false;
     if (message == WM_KEYDOWN || message == WM_CHAR || message == WM_IME_CHAR ||
-        message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN || message == WM_SETFOCUS) {
+        message == WM_IME_COMPOSITION || message == WM_LBUTTONDOWN ||
+        message == WM_RBUTTONDOWN || message == WM_SETFOCUS) {
         caret_blink_on_ = true;
     } else if (message == WM_KILLFOCUS) {
         caret_show_ = false;
         caret_blink_on_ = false;
-        KillTimer(window_, kCaretTimerId);
-        SendMessageW(window_, WM_PAINT, 0, 0);
+        if (window_) KillTimer(window_, kCaretTimerId);
+        RequestRender();
     }
     LRESULT result = 0;
-    text_services_->TxSendMessage(message, wparam, lparam, &result);
+    const HRESULT hr = text_services_->TxSendMessage(message, wparam, lparam, &result);
+    if (out_result) *out_result = result;
+    return hr != S_FALSE;
+}
+
+LRESULT RichEditHost::ForwardMessage(UINT message, WPARAM wparam, LPARAM lparam) {
+    LRESULT result = 0;
+    TryForwardMessage(message, wparam, lparam, &result);
     return result;
 }
 
+bool RichEditHost::HasTimer(UINT_PTR timer_id) const noexcept {
+    return active_timers_.contains(timer_id);
+}
+
 void RichEditHost::ToggleCaretBlink() {
+    if (shutting_down_) return;
     if (GetFocus() == window_ && caret_show_ && !read_only_) {
         caret_blink_on_ = !caret_blink_on_;
-        SendMessageW(window_, WM_PAINT, 0, 0);
+        RequestRender();
     }
 }
 
@@ -220,8 +259,7 @@ void RichEditHost::ApplyCharacterFormat(CHARFORMAT2W& format) {
     const HRESULT result = text_services_->TxSendMessage(
         EM_SETCHARFORMAT, SCF_SELECTION, reinterpret_cast<LPARAM>(&format), &ignored);
     if (SUCCEEDED(result) && on_change_) on_change_();
-    InvalidateRect(window_, &bounds_, FALSE);
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    RequestRender(&bounds_, FALSE);
 }
 
 void RichEditHost::ApplyFontFamily(const std::wstring& family) {
@@ -270,8 +308,7 @@ void RichEditHost::ApplyParagraphSpacing(double spacing_dip) {
     paragraph_format_.dwMask |= PFM_SPACEAFTER;
     paragraph_format_.dySpaceAfter = spacing_twips;
     if (SUCCEEDED(result) && on_change_) on_change_();
-    InvalidateRect(window_, &bounds_, FALSE);
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    RequestRender(&bounds_, FALSE);
 }
 
 void RichEditHost::SetReadOnly(bool read_only) {
@@ -280,12 +317,23 @@ void RichEditHost::SetReadOnly(bool read_only) {
     if (text_services_) text_services_->TxSendMessage(EM_SETREADONLY, read_only, 0, &ignored);
 }
 
+void RichEditHost::RequestRender(LPCRECT rect, BOOL erase) {
+    if (shutting_down_ || !window_) return;
+    if (on_request_render_) {
+        on_request_render_();
+    } else {
+        InvalidateRect(window_, rect, erase);
+    }
+}
+
 void RichEditHost::UpdateDefaultFormats(const Appearance& appearance) {
     character_format_ = {};
     character_format_.cbSize = sizeof(character_format_);
-    character_format_.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR;
+    character_format_.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_CHARSET;
     character_format_.yHeight = static_cast<LONG>(appearance.font_size_dip * 15.0);
     character_format_.crTextColor = RgbToColorRef(appearance.font_color);
+    character_format_.bCharSet = DEFAULT_CHARSET;
+    character_format_.bPitchAndFamily = DEFAULT_PITCH | FF_DONTCARE;
     StringCchCopyW(character_format_.szFaceName, LF_FACESIZE, appearance.font_family.c_str());
 
     paragraph_format_ = {};
@@ -316,12 +364,10 @@ BOOL RichEditHost::TxEnableScrollBar(INT, INT) { return TRUE; }
 BOOL RichEditHost::TxSetScrollRange(INT, LONG, INT, BOOL) { return TRUE; }
 BOOL RichEditHost::TxSetScrollPos(INT, INT, BOOL) { return TRUE; }
 void RichEditHost::TxInvalidateRect(LPCRECT rect, BOOL erase) {
-    InvalidateRect(window_, rect, erase);
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    RequestRender(rect, erase);
 }
 void RichEditHost::TxViewChange(BOOL update) {
-    InvalidateRect(window_, &bounds_, update);
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    RequestRender(&bounds_, update);
 }
 BOOL RichEditHost::TxCreateCaret(HBITMAP, INT width, INT height) {
     caret_width_ = std::max(width, 2);
@@ -331,25 +377,39 @@ BOOL RichEditHost::TxCreateCaret(HBITMAP, INT width, INT height) {
 BOOL RichEditHost::TxShowCaret(BOOL show) {
     caret_show_ = (show != FALSE);
     caret_blink_on_ = caret_show_;
-    if (caret_show_) {
-        UINT blink_time = GetCaretBlinkTime();
-        if (blink_time == 0) blink_time = 530;
-        SetTimer(window_, kCaretTimerId, blink_time, nullptr);
-    } else {
-        KillTimer(window_, kCaretTimerId);
+    if (window_) {
+        if (caret_show_ && !shutting_down_) {
+            UINT blink_time = GetCaretBlinkTime();
+            if (blink_time == INFINITE) {
+                KillTimer(window_, kCaretTimerId);
+            } else {
+                if (blink_time == 0) blink_time = 530;
+                SetTimer(window_, kCaretTimerId, blink_time, nullptr);
+            }
+        } else {
+            KillTimer(window_, kCaretTimerId);
+        }
     }
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    RequestRender();
     return TRUE;
 }
 BOOL RichEditHost::TxSetCaretPos(INT x, INT y) {
     caret_x_ = x;
     caret_y_ = y;
     caret_blink_on_ = true;
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    RequestRender();
     return TRUE;
 }
-BOOL RichEditHost::TxSetTimer(UINT id, UINT timeout) { return SetTimer(window_, id, timeout, nullptr) != 0; }
-void RichEditHost::TxKillTimer(UINT id) { KillTimer(window_, id); }
+BOOL RichEditHost::TxSetTimer(UINT id, UINT timeout) {
+    if (shutting_down_ || !window_) return FALSE;
+    if (SetTimer(window_, id, timeout, nullptr) == 0) return FALSE;
+    active_timers_.insert(id);
+    return TRUE;
+}
+void RichEditHost::TxKillTimer(UINT id) {
+    active_timers_.erase(id);
+    if (window_) KillTimer(window_, id);
+}
 void RichEditHost::TxScrollWindowEx(INT dx, INT dy, LPCRECT scroll, LPCRECT clip, HRGN region,
                                     LPRECT update, UINT flags) {
     ScrollWindowEx(window_, dx, dy, scroll, clip, region, update, flags);
@@ -367,14 +427,20 @@ HRESULT RichEditHost::TxDeactivate(LONG) { return S_OK; }
 HRESULT RichEditHost::TxGetClientRect(LPRECT rect) { if (!rect) return E_POINTER; *rect = bounds_; return S_OK; }
 HRESULT RichEditHost::TxGetViewInset(LPRECT rect) { if (!rect) return E_POINTER; SetRectEmpty(rect); return S_OK; }
 HRESULT RichEditHost::TxGetCharFormat(const CHARFORMATW** format) {
-    if (!format) return E_POINTER; *format = &character_format_; return S_OK;
+    if (!format) return E_POINTER;
+    *format = reinterpret_cast<const CHARFORMATW*>(&character_format_);
+    return S_OK;
 }
 HRESULT RichEditHost::TxGetParaFormat(const PARAFORMAT** format) {
-    if (!format) return E_POINTER; *format = reinterpret_cast<const PARAFORMAT*>(&paragraph_format_); return S_OK;
+    if (!format) return E_POINTER;
+    *format = reinterpret_cast<const PARAFORMAT*>(&paragraph_format_);
+    return S_OK;
 }
 COLORREF RichEditHost::TxGetSysColor(int index) { return GetSysColor(index); }
 HRESULT RichEditHost::TxGetBackStyle(TXTBACKSTYLE* style) {
-    if (!style) return E_POINTER; *style = TXTBACK_TRANSPARENT; return S_OK;
+    if (!style) return E_POINTER;
+    *style = TXTBACK_TRANSPARENT;
+    return S_OK;
 }
 HRESULT RichEditHost::TxGetMaxLength(DWORD* length) { if (!length) return E_POINTER; *length = 0x7FFFFFFE; return S_OK; }
 HRESULT RichEditHost::TxGetScrollBars(DWORD* bars) { if (!bars) return E_POINTER; *bars = 0; return S_OK; }
@@ -383,32 +449,46 @@ HRESULT RichEditHost::TxGetAcceleratorPos(LONG* position) { if (!position) retur
 HRESULT RichEditHost::TxGetExtent(LPSIZEL extent) {
     if (!extent) return E_POINTER;
     const UINT dpi = DpiForWindowOrSystem(window_);
-    extent->cx = MulDiv(bounds_.right - bounds_.left, 2540, dpi);
-    extent->cy = MulDiv(bounds_.bottom - bounds_.top, 2540, dpi);
+    const UINT safe_dpi = dpi ? dpi : 96;
+    extent->cx = MulDiv(std::max<LONG>(0, bounds_.right - bounds_.left), 2540, static_cast<int>(safe_dpi));
+    extent->cy = MulDiv(std::max<LONG>(0, bounds_.bottom - bounds_.top), 2540, static_cast<int>(safe_dpi));
     return S_OK;
 }
 HRESULT RichEditHost::OnTxCharFormatChange(const CHARFORMATW* format) {
-    if (format) character_format_ = *format; return S_OK;
+    if (!format) return E_INVALIDARG;
+    const std::size_t copy_size = std::min<std::size_t>(format->cbSize, sizeof(character_format_));
+    if (copy_size < sizeof(CHARFORMATW)) return E_INVALIDARG;
+    character_format_ = {};
+    std::memcpy(&character_format_, format, copy_size);
+    character_format_.cbSize = static_cast<UINT>(copy_size);
+    return S_OK;
 }
 HRESULT RichEditHost::OnTxParaFormatChange(const PARAFORMAT* format) {
-    if (format) std::memcpy(&paragraph_format_, format, std::min<size_t>(format->cbSize, sizeof(paragraph_format_)));
+    if (!format) return E_INVALIDARG;
+    const std::size_t copy_size = std::min<std::size_t>(format->cbSize, sizeof(paragraph_format_));
+    if (copy_size < sizeof(PARAFORMAT)) return E_INVALIDARG;
+    paragraph_format_ = {};
+    std::memcpy(&paragraph_format_, format, copy_size);
+    paragraph_format_.cbSize = static_cast<UINT>(copy_size);
     return S_OK;
 }
 HRESULT RichEditHost::TxGetPropertyBits(DWORD mask, DWORD* bits) {
     if (!bits) return E_POINTER;
     DWORD value = TXTBIT_RICHTEXT | TXTBIT_MULTILINE | TXTBIT_WORDWRAP |
-                  TXTBIT_SAVESELECTION | TXTBIT_ADVANCEDINPUT | TXTBIT_D2DDWRITE |
+                  TXTBIT_SAVESELECTION | TXTBIT_D2DDWRITE |
                   TXTBIT_D2DPIXELSNAPPED;
     if (read_only_) value |= TXTBIT_READONLY;
     *bits = value & mask;
     return S_OK;
 }
 HRESULT RichEditHost::TxNotify(DWORD notification, void*) {
-    if (!suppress_notifications_ && notification == EN_CHANGE && on_change_) on_change_();
+    if (!shutting_down_ && !suppress_notifications_ && notification == EN_CHANGE && on_change_) on_change_();
     return S_OK;
 }
-HIMC RichEditHost::TxImmGetContext() { return ImmGetContext(window_); }
-void RichEditHost::TxImmReleaseContext(HIMC context) { ImmReleaseContext(window_, context); }
+HIMC RichEditHost::TxImmGetContext() { return window_ ? ImmGetContext(window_) : nullptr; }
+void RichEditHost::TxImmReleaseContext(HIMC context) {
+    if (window_ && context) ImmReleaseContext(window_, context);
+}
 HRESULT RichEditHost::TxGetSelectionBarWidth(LONG* width) { if (!width) return E_POINTER; *width = 0; return S_OK; }
 
 BOOL RichEditHost::TxIsDoubleClickPending() {
@@ -419,12 +499,13 @@ HRESULT RichEditHost::TxGetWindow(HWND* window) { if (!window) return E_POINTER;
 HRESULT RichEditHost::TxSetForegroundWindow() { return SetForegroundWindow(window_) ? S_OK : S_FALSE; }
 HPALETTE RichEditHost::TxGetPalette() { return nullptr; }
 HRESULT RichEditHost::TxGetEastAsianFlags(LONG* flags) { if (!flags) return E_POINTER; *flags = 0; return S_OK; }
-HCURSOR RichEditHost::TxSetCursor2(HCURSOR cursor, BOOL text) { TxSetCursor(cursor, text); return cursor; }
+HCURSOR RichEditHost::TxSetCursor2(HCURSOR cursor, BOOL) { return SetCursor(cursor); }
 void RichEditHost::TxFreeTextServicesNotification() {}
 HRESULT RichEditHost::TxGetEditStyle(DWORD, DWORD* data) { if (!data) return E_POINTER; *data = 0; return S_OK; }
 HRESULT RichEditHost::TxGetWindowStyles(DWORD* style, DWORD* extended_style) {
     if (!style || !extended_style) return E_POINTER;
     *style = WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN;
+    if (read_only_) *style |= ES_READONLY;
     *extended_style = 0;
     return S_OK;
 }
@@ -432,8 +513,8 @@ HRESULT RichEditHost::TxShowDropCaret(BOOL show, HDC, LPCRECT) { return TxShowCa
 HRESULT RichEditHost::TxDestroyCaret() {
     caret_show_ = false;
     caret_blink_on_ = false;
-    KillTimer(window_, kCaretTimerId);
-    SendMessageW(window_, WM_PAINT, 0, 0);
+    if (window_) KillTimer(window_, kCaretTimerId);
+    RequestRender();
     return S_OK;
 }
 HRESULT RichEditHost::TxGetHorzExtent(LONG* extent) { if (!extent) return E_POINTER; *extent = 0; return S_OK; }

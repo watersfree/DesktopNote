@@ -22,6 +22,7 @@ constexpr UINT_PTR kAutosaveTimer = 1;
 constexpr UINT_PTR kIdleTrimTimer = 2;
 constexpr UINT_PTR kTrayRetryTimer = 3;
 constexpr UINT kAutosaveDelayMilliseconds = 500;
+constexpr UINT kMaxAutosaveDelayMilliseconds = 5000;
 constexpr UINT kAutosaveRetryMilliseconds = 2000;
 constexpr UINT kIdleCheckIntervalMilliseconds = 5000;
 constexpr UINT kTrayRetryIntervalMilliseconds = 2000;
@@ -240,6 +241,14 @@ void Application::ActivateNote(std::size_t index) {
 
 void Application::ScheduleSave() {
     if (!controller_window_ || !state_ready_ || exiting_) return;
+    const ULONGLONG now = GetTickCount64();
+    if (!save_pending_ || first_dirty_tick_ == 0) {
+        first_dirty_tick_ = now;
+    }
+    if (now - first_dirty_tick_ >= kMaxAutosaveDelayMilliseconds) {
+        SaveNow();
+        return;
+    }
     save_pending_ = true;
     SetTimer(controller_window_, kAutosaveTimer, kAutosaveDelayMilliseconds, nullptr);
 }
@@ -247,6 +256,7 @@ void Application::ScheduleSave() {
 bool Application::SaveNow() {
     if (!controller_window_ || !state_ready_ || exiting_) return false;
     KillTimer(controller_window_, kAutosaveTimer);
+    first_dirty_tick_ = 0;
     try {
         AppState state;
         state.last_active_note_id = active_window_ ? active_window_->note().id : std::string{};
@@ -483,11 +493,15 @@ void Application::ShowAllWindows() {
         CreateNewNote();
         return;
     }
-    for (auto& window : windows_) window->Show(true);
-    if (active_window_) {
-        active_window_->Activate();
-    } else if (!windows_.empty()) {
+    if (!active_window_) {
         active_window_ = windows_.front().get();
+    }
+    for (auto& window : windows_) {
+        if (window.get() != active_window_) {
+            window->Show(false);
+        }
+    }
+    if (active_window_) {
         active_window_->Activate();
     }
 }
@@ -600,6 +614,7 @@ LRESULT Application::HandleControllerMessage(UINT message, WPARAM wparam, LPARAM
             CreateNewNote(reinterpret_cast<NoteWindow*>(lparam));
             return 0;
         case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
             for (auto& window : windows_) {
                 window->ClampToVisibleWorkArea();
                 window->ReapplyDesktopMode();
@@ -625,8 +640,18 @@ LRESULT Application::HandleControllerMessage(UINT message, WPARAM wparam, LPARAM
                 }
             }
             return 0;
+        case WM_POWERBROADCAST:
+            if (wparam == PBT_APMSUSPEND) {
+                SaveNow();
+            }
+            return TRUE;
         case WM_QUERYENDSESSION:
             return SaveNow() ? TRUE : FALSE;
+        case WM_ENDSESSION:
+            if (wparam != 0) {
+                SaveNow();
+            }
+            return 0;
         case WM_CLOSE:
             Exit();
             return 0;

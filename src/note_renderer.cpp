@@ -50,11 +50,15 @@ void NoteRenderer::ReleaseResources() {
     surface_bits_ = nullptr;
     surface_width_ = 0;
     surface_height_ = 0;
+    surface_dpi_ = 0;
 }
 
 bool NoteRenderer::EnsureDrawingResources(HWND window, int width, int height) {
     if (width <= 0 || height <= 0 || !d2d_factory_) return false;
-    if (surface_width_ == width && surface_height_ == height && render_target_) return true;
+    const UINT dpi = DpiForWindowOrSystem(window);
+    if (surface_width_ == width && surface_height_ == height && surface_dpi_ == dpi && render_target_) {
+        return true;
+    }
     ReleaseResources();
 
     BITMAPINFO info{};
@@ -66,24 +70,37 @@ bool NoteRenderer::EnsureDrawingResources(HWND window, int width, int height) {
     info.bmiHeader.biCompression = BI_RGB;
     memory_dc_ = CreateCompatibleDC(nullptr);
     surface_bitmap_ = CreateDIBSection(memory_dc_, &info, DIB_RGB_COLORS, &surface_bits_, nullptr, 0);
-    if (!memory_dc_ || !surface_bitmap_ || !surface_bits_) return false;
+    if (!memory_dc_ || !surface_bitmap_ || !surface_bits_) {
+        ReleaseResources();
+        return false;
+    }
     old_bitmap_ = SelectObject(memory_dc_, surface_bitmap_);
 
     const auto properties = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
-        static_cast<float>(DpiForWindowOrSystem(window)),
-        static_cast<float>(DpiForWindowOrSystem(window)),
+        static_cast<float>(dpi),
+        static_cast<float>(dpi),
         D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
-    if (FAILED(d2d_factory_->CreateDCRenderTarget(&properties, &render_target_))) return false;
+    if (FAILED(d2d_factory_->CreateDCRenderTarget(&properties, &render_target_))) {
+        ReleaseResources();
+        return false;
+    }
     surface_width_ = width;
     surface_height_ = height;
+    surface_dpi_ = dpi;
     return true;
 }
 
 bool NoteRenderer::Render(HWND window, const Note& note, RichEditHost* rich_edit,
                           bool is_collapsed, int collapsed_edge) {
-    if (!window || !d2d_factory_) return false;
+    if (!window || !d2d_factory_ || is_rendering_) return false;
+    struct RenderGuard {
+        bool& flag;
+        explicit RenderGuard(bool& value) : flag(value) { flag = true; }
+        ~RenderGuard() { flag = false; }
+    } render_guard(is_rendering_);
+
     RECT client{};
     GetClientRect(window, &client);
     const int width = client.right;
@@ -245,15 +262,12 @@ bool NoteRenderer::Render(HWND window, const Note& note, RichEditHost* rich_edit
     }
     if (FAILED(draw_result) || FAILED(text_draw_result)) return false;
 
-    RECT window_rect{};
-    GetWindowRect(window, &window_rect);
-    POINT destination{window_rect.left, window_rect.top};
     POINT source{0, 0};
     SIZE size{width, height};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
 
     const BOOL updated = UpdateLayeredWindow(
-        window, nullptr, &destination, &size, memory_dc_, &source, 0, &blend, ULW_ALPHA);
+        window, nullptr, nullptr, &size, memory_dc_, &source, 0, &blend, ULW_ALPHA);
     ValidateRect(window, nullptr);
     return updated != FALSE;
 }

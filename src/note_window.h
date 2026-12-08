@@ -68,6 +68,11 @@ private:
     void MarkTextDirty();
     void ApplyModeInternal(WindowMode mode, bool update_model);
     bool Render();
+    void RequestRender();
+    void BeginWindowDrag();
+    void UpdateWindowDrag(bool force_commit = false);
+    void CommitWindowDragPosition();
+    void EndWindowDrag();
     void CheckAutoHide();
     void CollapseToEdge();
     void ExpandFromEdge();
@@ -95,6 +100,20 @@ private:
     RECT expanded_rect_{};
     int wheel_delta_remainder_ = 0;
     bool last_render_succeeded_ = false;
+    bool is_rendering_ = false;
+    bool render_pending_ = false;
+    bool in_size_move_ = false;
+    bool drag_active_ = false;
+    bool drag_move_pending_ = false;
+    bool drag_timer_armed_ = false;
+    POINT drag_start_cursor_{};
+    RECT drag_start_note_rect_{};
+    RECT drag_start_toolbar_rect_{};
+    bool drag_move_toolbar_ = false;
+    int drag_last_note_x_ = 0;
+    int drag_last_note_y_ = 0;
+    double drag_frame_interval_ms_ = 8.33;
+    double drag_last_commit_ms_ = 0.0;
 };
 
 }  // namespace desktopnote

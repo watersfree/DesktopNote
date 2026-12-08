@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(DesktopNote VERSION 2.0.0 LANGUAGES CXX RC)
+project(DesktopNote VERSION 2.0.1 LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,9 +51,27 @@ if(MSVC)
     $<$<CONFIG:Release>:/OPT:ICF>
   )
 else()
-  target_compile_options(desktopnote_core PRIVATE -Wall -Wextra -Wpedantic)
-  target_compile_options(DesktopNote PRIVATE -Wall -Wextra -Wpedantic)
-  target_link_options(DesktopNote PRIVATE -static -static-libgcc -static-libstdc++ -municode)
+  target_compile_options(desktopnote_core PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<CONFIG:Release>:-Os -ffunction-sections -fdata-sections>
+  )
+  target_compile_options(DesktopNote PRIVATE
+    -Wall -Wextra -Wpedantic
+    $<$<CONFIG:Release>:-Os -ffunction-sections -fdata-sections>
+  )
+  target_link_options(DesktopNote PRIVATE
+    -static -static-libgcc -static-libstdc++ -municode
+    $<$<CONFIG:Release>:-Wl,--gc-sections -Wl,-s>
+  )
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_compile_options(desktopnote_core PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+    target_compile_options(DesktopNote PRIVATE $<$<CONFIG:Release>:-flto=thin>)
+    target_link_options(DesktopNote PRIVATE
+      -fuse-ld=lld
+      $<$<CONFIG:Release>:-flto=thin -Wl,--icf=all>
+    )
+    target_link_libraries(DesktopNote PRIVATE pthread)
+  endif()
 endif()
 
 include(CTest)
@@ -90,6 +108,10 @@ if(BUILD_TESTING)
     target_compile_options(DesktopNoteRichEditTests PRIVATE /W4 /permissive- /utf-8)
     target_compile_options(DesktopNoteWindowTests PRIVATE /W4 /permissive- /utf-8)
     target_link_options(DesktopNoteWindowTests PRIVATE /MANIFEST:NO)
+  elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    target_link_options(DesktopNoteTests PRIVATE -fuse-ld=lld $<$<CONFIG:Release>:-flto=thin>)
+    target_link_options(DesktopNoteRichEditTests PRIVATE -fuse-ld=lld $<$<CONFIG:Release>:-flto=thin>)
+    target_link_options(DesktopNoteWindowTests PRIVATE -fuse-ld=lld $<$<CONFIG:Release>:-flto=thin>)
   endif()
   add_test(NAME DesktopNoteTests COMMAND DesktopNoteTests)
   add_test(NAME DesktopNoteRichEditTests COMMAND DesktopNoteRichEditTests)

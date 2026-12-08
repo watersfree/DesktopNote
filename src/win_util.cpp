@@ -3,7 +3,7 @@
 #include <shlobj.h>
 
 #include <array>
-#include <fstream>
+#include <cstdio>
 #include <stdexcept>
 #include <vector>
 
@@ -92,8 +92,9 @@ std::wstring GetLastErrorMessage(DWORD error) {
 }
 
 UINT DpiForWindowOrSystem(HWND window) {
-    if (window) return GetDpiForWindow(window);
-    return GetDpiForSystem();
+    UINT dpi = window ? GetDpiForWindow(window) : 0;
+    if (dpi == 0) dpi = GetDpiForSystem();
+    return dpi ? dpi : 96;
 }
 
 int DipToPixel(double dip, UINT dpi) {
@@ -118,15 +119,23 @@ void LogDebug(const std::string& message) {
     try {
         const auto log_path = DesktopNoteDataRoot() / L"debug.log";
         std::filesystem::create_directories(log_path.parent_path());
-        std::ofstream file(log_path, std::ios::app);
-        if (file) {
+        HANDLE file = CreateFileW(log_path.c_str(), FILE_APPEND_DATA,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
             SYSTEMTIME st{};
             GetLocalTime(&st);
             char time_buf[64]{};
-            sprintf_s(time_buf, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] ",
-                      st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-            file << time_buf << message << "\n";
-            file.flush();
+            const int prefix_len = std::snprintf(
+                time_buf, sizeof(time_buf), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] ",
+                st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+            std::string line;
+            if (prefix_len > 0) line.assign(time_buf, static_cast<std::size_t>(prefix_len));
+            line += message;
+            line += "\r\n";
+            DWORD written = 0;
+            WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+            CloseHandle(file);
         }
     } catch (...) {}
 }

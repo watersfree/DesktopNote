@@ -4,6 +4,7 @@
 
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <imm.h>
 #include <objbase.h>
 #include <windows.h>
 
@@ -326,6 +327,24 @@ void TestBoundaryLayout() {
     window.SetWindowMode(WindowMode::Desktop);
     if (window.note().window.mode == WindowMode::Desktop) {
         CHECK(!IsWindowVisible(toolbar));
+
+        // Win+D / Minimize protection
+        SendMessageW(note_window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        CHECK(!IsIconic(note_window));
+
+        // Mouse activate non-intrusive behavior
+        const LRESULT ma = SendMessageW(note_window, WM_MOUSEACTIVATE,
+                                        reinterpret_cast<WPARAM>(note_window),
+                                        MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN));
+        CHECK(ma == MA_NOACTIVATE);
+
+        // Z-order stability and anti-hide protection in Desktop mode
+        WINDOWPOS wp{};
+        wp.hwnd = note_window;
+        wp.flags = SWP_HIDEWINDOW;
+        SendMessageW(note_window, WM_WINDOWPOSCHANGING, 0, reinterpret_cast<LPARAM>(&wp));
+        CHECK((wp.flags & SWP_HIDEWINDOW) == 0);
+        CHECK((wp.flags & SWP_NOZORDER) != 0);
     } else {
         CHECK(window.note().window.mode == WindowMode::Normal);
         CHECK(IsWindowVisible(toolbar));
@@ -353,6 +372,19 @@ void TestBoundaryLayout() {
     CHECK(sizing.right - sizing.left == DipToPixel(300.0, dpi));
     CHECK(sizing.bottom - sizing.top >= DipToPixel(150.0, dpi));
 
+    // IME, input language change, foreign timer, and caret blink timer safety
+    SendMessageW(note_window, WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL);
+    SendMessageW(note_window, WM_IME_NOTIFY, IMN_SETOPENSTATUS, 0);
+    SendMessageW(note_window, WM_INPUTLANGCHANGE, GB2312_CHARSET, 0x08040804);
+    SendMessageW(note_window, WM_TIMER, 0x7777, 0);
+    SendMessageW(note_window, WM_TIMER, RichEditHost::kCaretTimerId, 0);
+    MSG pending{};
+    while (PeekMessageW(&pending, note_window, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&pending);
+        DispatchMessageW(&pending);
+    }
+    CHECK(window.last_render_succeeded());
+
     window.Destroy();
 
     Note compact_note;
@@ -368,9 +400,78 @@ void TestBoundaryLayout() {
     CoUninitialize();
 }
 
+void TestNoteWindowImeAndTimerSafety() {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HRESULT com_result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    CHECK(SUCCEEDED(com_result));
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES};
+    InitCommonControlsEx(&controls);
+
+    Note note;
+    note.id = "ime-timer-safety";
+    note.window.x_dip = 120.0;
+    note.window.y_dip = 120.0;
+    note.window.width_dip = 420.0;
+    note.window.height_dip = 320.0;
+    NoteWindow window(GetModuleHandleW(nullptr), std::move(note), {});
+    CHECK(window.Create());
+    const HWND note_window = window.hwnd();
+    CHECK(note_window != nullptr);
+    CHECK(window.last_render_succeeded());
+
+    window.Show(true);
+    SendMessageW(note_window, WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL);
+    SendMessageW(note_window, WM_IME_NOTIFY, IMN_SETOPENSTATUS, 0);
+    SendMessageW(note_window, WM_INPUTLANGCHANGE, GB2312_CHARSET, 0x08040804);
+    SendMessageW(note_window, WM_SETFOCUS, 0, 0);
+    SendMessageW(note_window, WM_TIMER, 0x7777, 0);
+    SendMessageW(note_window, WM_TIMER, RichEditHost::kCaretTimerId, 0);
+    SendMessageW(note_window, WM_PAINT, 0, 0);
+
+    MSG pending{};
+    while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&pending);
+        DispatchMessageW(&pending);
+    }
+    CHECK(window.last_render_succeeded());
+
+    // Moving note keeps toolbar aligned without resizing or drifting
+    const HWND toolbar = FindOwnedToolbar(note_window);
+    CHECK(toolbar != nullptr);
+    RECT before_note{};
+    RECT before_toolbar{};
+    CHECK(GetWindowRect(note_window, &before_note));
+    CHECK(GetWindowRect(toolbar, &before_toolbar));
+    const int expected_dx = 40;
+    const int expected_dy = 30;
+    SetWindowPos(note_window, nullptr, before_note.left + expected_dx, before_note.top + expected_dy,
+                 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT after_note{};
+    RECT after_toolbar{};
+    CHECK(GetWindowRect(note_window, &after_note));
+    CHECK(GetWindowRect(toolbar, &after_toolbar));
+    CHECK(after_note.left == before_note.left + expected_dx);
+    CHECK(after_note.top == before_note.top + expected_dy);
+    CHECK(after_toolbar.left == after_note.left);
+    CHECK(after_toolbar.right - after_toolbar.left == before_toolbar.right - before_toolbar.left);
+    CHECK(after_toolbar.bottom - after_toolbar.top == before_toolbar.bottom - before_toolbar.top);
+
+    SendMessageW(note_window, WM_KILLFOCUS, 0, 0);
+    window.Destroy();
+    CoUninitialize();
+}
+
 }  // namespace
 
 int main() {
+    try {
+        TestNoteWindowImeAndTimerSafety();
+        std::cout << "[PASS] Note window IME, focus, and timer safety\n";
+    } catch (const std::exception& error) {
+        std::cerr << "[FAIL] " << error.what() << '\n';
+        return 1;
+    }
+
     if (DesktopEmbedder::FindDesktopHost() == nullptr) {
         std::cout << "[SKIP] Interactive Explorer desktop is unavailable\n";
         return 0;

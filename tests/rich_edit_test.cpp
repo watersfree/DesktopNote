@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <d2d1helper.h>
+#include <imm.h>
 #include <objbase.h>
 #include <richedit.h>
 
@@ -179,12 +180,80 @@ void TestRichTextRoundTripAndDraw() {
     factory->Release();
 }
 
+void TestImeAndHostContracts() {
+    ComApartment apartment;
+    Window host_window;
+
+    Appearance appearance;
+    appearance.font_family = L"Microsoft YaHei UI";
+    appearance.font_size_dip = 16.0;
+    appearance.font_color = 0xFFFFFF;
+    appearance.background_color = 0x1E1E24;
+
+    int render_requests = 0;
+    RichEditHost host(host_window.Get(), [] {}, [&render_requests] { ++render_requests; });
+    host.SetBounds(RECT{10, 12, 410, 230});
+    CHECK(host.Initialize(appearance));
+
+    // Must not enable UWP-only TXTBIT_ADVANCEDINPUT (0x20000000)
+    DWORD bits = 0;
+    CHECK(SUCCEEDED(host.TxGetPropertyBits(0xFFFFFFFFU, &bits)));
+    CHECK((bits & 0x20000000U) == 0);
+    CHECK((bits & TXTBIT_D2DDWRITE) != 0);
+
+    // Must preserve full CHARFORMAT2W (including zh-CN LCID 2052) safely
+    const CHARFORMATW* default_cf = nullptr;
+    CHECK(SUCCEEDED(host.TxGetCharFormat(&default_cf)));
+    CHECK(default_cf != nullptr);
+    CHECK(default_cf->cbSize == sizeof(CHARFORMAT2W));
+
+    CHARFORMAT2W zh_cf{};
+    zh_cf.cbSize = sizeof(zh_cf);
+    zh_cf.dwMask = CFM_FACE | CFM_SIZE | CFM_LCID;
+    zh_cf.yHeight = 240;
+    zh_cf.lcid = 0x0804;  // zh-CN (2052)
+    CHECK(SUCCEEDED(host.OnTxCharFormatChange(reinterpret_cast<const CHARFORMATW*>(&zh_cf))));
+    const CHARFORMATW* updated_cf = nullptr;
+    CHECK(SUCCEEDED(host.TxGetCharFormat(&updated_cf)));
+    CHECK(updated_cf != nullptr);
+    CHECK(updated_cf->cbSize == sizeof(CHARFORMAT2W));
+    CHECK(reinterpret_cast<const CHARFORMAT2W*>(updated_cf)->lcid == 0x0804);
+
+    // Reject null or undersized format buffers
+    CHECK(FAILED(host.OnTxCharFormatChange(nullptr)));
+    CHARFORMATW undersized{};
+    undersized.cbSize = 16;
+    CHECK(FAILED(host.OnTxCharFormatChange(&undersized)));
+
+    // Host invalidation/caret callbacks must request async render rather than syncing WM_PAINT
+    const int before_requests = render_requests;
+    host.TxInvalidateRect(nullptr, FALSE);
+    host.TxViewChange(FALSE);
+    host.TxSetCaretPos(12, 14);
+    host.TxShowCaret(TRUE);
+    host.TxDestroyCaret();
+    CHECK(render_requests >= before_requests + 5);
+
+    // Track Msftedit timers explicitly
+    CHECK(!host.HasTimer(0x102));
+    CHECK(host.TxSetTimer(0x102, 500));
+    CHECK(host.HasTimer(0x102));
+    host.TxKillTimer(0x102);
+    CHECK(!host.HasTimer(0x102));
+
+    // WM_IME_SETCONTEXT returns S_FALSE from Msftedit, so TryForwardMessage reports unhandled
+    LRESULT ime_result = -1;
+    const bool ime_handled = host.TryForwardMessage(WM_IME_SETCONTEXT, TRUE, ISC_SHOWUIALL, &ime_result);
+    CHECK(!ime_handled);
+}
+
 }  // namespace
 
 int main() {
     try {
         TestRichTextRoundTripAndDraw();
-        std::cout << "[PASS] Windowless RichEdit RTF round-trip and Direct2D draw\n";
+        TestImeAndHostContracts();
+        std::cout << "[PASS] Windowless RichEdit RTF round-trip, IME contracts, and Direct2D draw\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "[FAIL] " << error.what() << '\n';

@@ -221,14 +221,19 @@ bool NoteToolbar::Create() {
 
     UpdateToolbarFonts(dpi);
     LayoutToolbar(dpi);
+    last_layout_width_ = dimensions.width;
+    last_layout_height_ = dimensions.height;
+    last_layout_dpi_ = dpi;
 
     HDC dc = GetDC(toolbar_);
-    LOGFONTW query{};
-    query.lfCharSet = DEFAULT_CHARSET;
     std::set<std::wstring> fonts;
-    EnumFontFamiliesExW(dc, &query, reinterpret_cast<FONTENUMPROCW>(CollectFonts),
-                        reinterpret_cast<LPARAM>(&fonts), 0);
-    ReleaseDC(toolbar_, dc);
+    if (dc) {
+        LOGFONTW query{};
+        query.lfCharSet = DEFAULT_CHARSET;
+        EnumFontFamiliesExW(dc, &query, reinterpret_cast<FONTENUMPROCW>(CollectFonts),
+                            reinterpret_cast<LPARAM>(&fonts), 0);
+        ReleaseDC(toolbar_, dc);
+    }
 
     int selected_font = -1;
     int index = 0;
@@ -423,46 +428,63 @@ void NoteToolbar::LayoutToolbar(UINT dpi) {
 bool NoteToolbar::PositionToolbar() {
     if (!toolbar_ || !parent_window_) return false;
     RECT note_rect{};
+    if (!GetWindowRect(parent_window_, &note_rect)) return false;
+    return PositionToolbarForRect(note_rect, false);
+}
+
+bool NoteToolbar::PositionToolbarForRect(const RECT& note_rect, bool lock_dock_side) {
+    if (!toolbar_ || !parent_window_) return false;
     RECT toolbar_rect{};
-    GetWindowRect(parent_window_, &note_rect);
     GetWindowRect(toolbar_, &toolbar_rect);
     const UINT dpi = DpiForWindowOrSystem(parent_window_);
-    const auto dimensions = GetToolbarDimensions(parent_window_, dpi);
     const int old_width = toolbar_rect.right - toolbar_rect.left;
     const int old_height = toolbar_rect.bottom - toolbar_rect.top;
-    const int width = dimensions.width;
-    const int height = dimensions.height;
-    const bool size_changed = old_width != width || old_height != height;
 
     MONITORINFO monitor{};
     monitor.cbSize = sizeof(monitor);
-    GetMonitorInfoW(MonitorFromWindow(parent_window_, MONITOR_DEFAULTTONEAREST), &monitor);
-
-    // Smart external placement:
-    // If there is enough room ABOVE the note, dock ABOVE.
-    // Otherwise, if there is room BELOW the note (e.g. note is near top of screen), dock BELOW.
-    // Otherwise, place above or top.
-    const int space_above = note_rect.top - monitor.rcWork.top;
-    const int space_below = monitor.rcWork.bottom - note_rect.bottom;
+    const bool monitor_found =
+        GetMonitorInfoW(MonitorFromRect(&note_rect, MONITOR_DEFAULTTONEAREST), &monitor) != FALSE;
+    const int work_width = monitor_found
+        ? std::max(1L, monitor.rcWork.right - monitor.rcWork.left)
+        : std::max(1, GetSystemMetrics(SM_CXSCREEN));
+    const int reference_width = std::max(1L, note_rect.right - note_rect.left);
+    const int width = std::min(reference_width, work_width);
+    const int height = DipToPixel(GetToolbarHeightDip(GetToolbarLayout(width, dpi)), dpi);
+    const bool size_changed = old_width != width || old_height != height;
 
     const bool was_at_bottom = at_bottom_;
-    if (space_above >= height) {
-        at_bottom_ = false;
-    } else if (space_below >= height) {
-        at_bottom_ = true;
-    } else {
-        at_bottom_ = space_below > space_above;
+    if (!lock_dock_side && monitor_found) {
+        const int space_above = note_rect.top - monitor.rcWork.top;
+        const int space_below = monitor.rcWork.bottom - note_rect.bottom;
+        if (space_above >= height) {
+            at_bottom_ = false;
+        } else if (space_below >= height) {
+            at_bottom_ = true;
+        } else {
+            at_bottom_ = space_below > space_above;
+        }
     }
 
     const int target_x = note_rect.left;
     const int target_y = at_bottom_ ? note_rect.bottom : (note_rect.top - height);
+    const bool pos_changed = toolbar_rect.left != target_x || toolbar_rect.top != target_y;
 
-    const HWND insert_after = note_.window.mode == WindowMode::TopMost ? HWND_TOPMOST : HWND_TOP;
-    SetWindowPos(toolbar_, insert_after, target_x, target_y, width, height,
-                 SWP_NOACTIVATE | (toolbar_visible_ ? SWP_SHOWWINDOW : 0));
-    if (size_changed) {
+    if (!pos_changed && !size_changed) {
+        return was_at_bottom != at_bottom_;
+    }
+
+    if (!size_changed) {
+        SetWindowPos(toolbar_, nullptr, target_x, target_y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        const HWND insert_after = note_.window.mode == WindowMode::TopMost ? HWND_TOPMOST : HWND_TOP;
+        SetWindowPos(toolbar_, insert_after, target_x, target_y, width, height,
+                     SWP_NOACTIVATE | (toolbar_visible_ && !IsWindowVisible(toolbar_) ? SWP_SHOWWINDOW : 0));
         UpdateToolbarFonts(dpi);
         LayoutToolbar(dpi);
+        last_layout_width_ = width;
+        last_layout_height_ = height;
+        last_layout_dpi_ = dpi;
         InvalidateRect(toolbar_, nullptr, FALSE);
     }
     return size_changed || (was_at_bottom != at_bottom_);
@@ -552,8 +574,14 @@ LRESULT NoteToolbar::HandleToolbarMessage(UINT message, WPARAM wparam, LPARAM lp
     } else if (message == WM_WINDOWPOSCHANGED) {
         auto* pos = reinterpret_cast<WINDOWPOS*>(lparam);
         if (pos && !(pos->flags & SWP_NOSIZE)) {
-            LayoutToolbar(DpiForWindowOrSystem(toolbar_));
-            RedrawWindow(toolbar_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            const UINT dpi = DpiForWindowOrSystem(toolbar_);
+            if (pos->cx != last_layout_width_ || pos->cy != last_layout_height_ || dpi != last_layout_dpi_) {
+                LayoutToolbar(dpi);
+                last_layout_width_ = pos->cx;
+                last_layout_height_ = pos->cy;
+                last_layout_dpi_ = dpi;
+                RedrawWindow(toolbar_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
         }
     } else if (message == WM_CTLCOLORSTATIC) {
         HDC dc = reinterpret_cast<HDC>(wparam);
@@ -593,11 +621,13 @@ LRESULT NoteToolbar::HandleToolbarMessage(UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         }
     } else if (message == WM_NCLBUTTONDOWN && wparam == HTCAPTION) {
-        SetForegroundWindow(parent_window_);
+        if (note_.window.locked || note_.window.mode == WindowMode::Desktop) return 0;
+        ReleaseCapture();
         SendMessageW(parent_window_, WM_NCLBUTTONDOWN, HTCAPTION, lparam);
         return 0;
     } else if (message == WM_LBUTTONDOWN) {
-        SetForegroundWindow(parent_window_);
+        if (note_.window.locked || note_.window.mode == WindowMode::Desktop) return 0;
+        ReleaseCapture();
         POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
         ClientToScreen(toolbar_, &pt);
         SendMessageW(parent_window_, WM_NCLBUTTONDOWN, HTCAPTION, MAKELPARAM(pt.x, pt.y));
@@ -647,9 +677,12 @@ LRESULT NoteToolbar::HandleToolbarMessage(UINT message, WPARAM wparam, LPARAM lp
                 const LRESULT length = SendMessageW(draw->hwndItem, CB_GETLBTEXTLEN, draw->itemID, 0);
                 if (length >= 0) {
                     std::wstring value(static_cast<std::size_t>(length) + 1, L'\0');
-                    SendMessageW(draw->hwndItem, CB_GETLBTEXT, draw->itemID,
-                                 reinterpret_cast<LPARAM>(value.data()));
-                    value.resize(static_cast<std::size_t>(length));
+                    const LRESULT copied = SendMessageW(draw->hwndItem, CB_GETLBTEXT, draw->itemID,
+                                                        reinterpret_cast<LPARAM>(value.data()));
+                    const std::size_t actual_length = copied >= 0
+                        ? std::min(static_cast<std::size_t>(copied), static_cast<std::size_t>(length))
+                        : 0;
+                    value.resize(actual_length);
                     const int saved = SaveDC(draw->hDC);
                     SelectObject(draw->hDC, toolbar_font_.get());
                     SetBkMode(draw->hDC, TRANSPARENT);

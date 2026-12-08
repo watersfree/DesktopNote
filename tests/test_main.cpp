@@ -217,6 +217,58 @@ void TestStoreMigrationAndRecovery() {
     std::filesystem::remove_all(directory);
 }
 
+void TestMultiTierRecoveryChain() {
+    const auto directory = NewTestDirectory();
+    try {
+        DataStore store(directory);
+        auto state = CreateDefaultState();
+
+        // 0. Initial save: V0-Timestamped
+        state.notes.front().title = "V0-Timestamped";
+        store.Save(state, false);
+
+        // 1. Save V1 with create_backup=true -> backs up existing data.json (V0-Timestamped) to backups/
+        state.notes.front().title = "V1";
+        store.Save(state, true);
+
+        // 2. Save V2: data.json=V2, data.json.bak=V1
+        state.notes.front().title = "V2";
+        store.Save(state, false);
+        CHECK(std::filesystem::exists(directory / L"data.json.bak"));
+
+        // 3. Save V3: data.json=V3, data.json.bak=V2, data.json.bak2=V1
+        state.notes.front().title = "V3";
+        store.Save(state, false);
+        CHECK(std::filesystem::exists(directory / L"data.json.bak2"));
+
+        // Verify primary loads V3 normally
+        CHECK(store.Load().notes.front().title == "V3");
+
+        // Test Tier 1 Recovery: Corrupt data.json -> recovers V2 from .bak
+        WriteFile(directory / L"data.json", "{corrupt-v3");
+        auto recovered1 = store.Load();
+        CHECK(recovered1.notes.front().title == "V2");
+
+        // Test Tier 2 Recovery: Corrupt data.json and data.json.bak -> recovers V1 from .bak2
+        WriteFile(directory / L"data.json", "{corrupt-v3");
+        WriteFile(directory / L"data.json.bak", "{corrupt-v2");
+        auto recovered2 = store.Load();
+        CHECK(recovered2.notes.front().title == "V1");
+
+        // Test Tier 3 Recovery: Corrupt data.json, .bak, and .bak2 -> recovers from backups/
+        WriteFile(directory / L"data.json", "{corrupt-v3");
+        WriteFile(directory / L"data.json.bak", "{corrupt-v2");
+        WriteFile(directory / L"data.json.bak2", "{corrupt-v1");
+        auto recovered3 = store.Load();
+        CHECK(recovered3.notes.front().title == "V0-Timestamped");
+
+    } catch (...) {
+        std::filesystem::remove_all(directory);
+        throw;
+    }
+    std::filesystem::remove_all(directory);
+}
+
 void TestCorruptVersionTwoDoesNotResurrectLegacy() {
     const auto directory = NewTestDirectory();
     try {
@@ -364,6 +416,7 @@ int main() {
         {"legacy defaults match WPF", TestLegacyDefaultsMatchWpf},
         {"normalization", TestNormalization},
         {"store migration and recovery", TestStoreMigrationAndRecovery},
+        {"multi-tier recovery chain", TestMultiTierRecoveryChain},
         {"corrupt v2 does not resurrect legacy", TestCorruptVersionTwoDoesNotResurrectLegacy},
         {"corrupt legacy recovery", TestCorruptLegacyRecovery},
         {"backup rotation", TestBackupRotation},
