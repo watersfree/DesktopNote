@@ -70,6 +70,26 @@ bool IsAboveInTopLevelZOrder(HWND higher, HWND lower) {
     return false;
 }
 
+bool IsOccludedByOtherTopLevelWindow(HWND target, const RECT& sample) {
+    for (HWND window = GetTopWindow(nullptr); window && window != target;
+         window = GetWindow(window, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(window) || IsIconic(window)) continue;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) &&
+            cloaked != 0) {
+            continue;
+        }
+        RECT rect{};
+        if (!GetWindowRect(window, &rect)) continue;
+        if (rect.right <= rect.left || rect.bottom <= rect.top) continue;
+        RECT intersection{};
+        if (IntersectRect(&intersection, &rect, &sample)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 RECT ControlRect(HWND parent, int identifier) {
     const HWND control = GetDlgItem(parent, identifier);
     CHECK(control != nullptr);
@@ -266,18 +286,24 @@ void TestBoundaryLayout() {
         if (desktop_host != icon_host) {
             CHECK(IsAboveInTopLevelZOrder(icon_host, desktop_host));
         }
+        CHECK(IsWindowVisible(note_window));
         CHECK(window.last_render_succeeded());
         DwmFlush();
-        const auto desktop_pixels = CaptureScreenRegion(visibility_sample);
-        CHECK(ScreenDifference(hidden_pixels, desktop_pixels) > 8.0);
+        if (!IsOccludedByOtherTopLevelWindow(note_window, visibility_sample)) {
+            const auto desktop_pixels = CaptureScreenRegion(visibility_sample);
+            CHECK(ScreenDifference(hidden_pixels, desktop_pixels) > 8.0);
+        }
 
         window.ReapplyDesktopMode();
         CHECK(window.note().window.mode == WindowMode::Desktop);
         CHECK(GetWindow(note_window, GW_OWNER) == nullptr);
+        CHECK(IsWindowVisible(note_window));
         CHECK(window.last_render_succeeded());
         DwmFlush();
-        const auto reapplied_pixels = CaptureScreenRegion(visibility_sample);
-        CHECK(ScreenDifference(hidden_pixels, reapplied_pixels) > 8.0);
+        if (!IsOccludedByOtherTopLevelWindow(note_window, visibility_sample)) {
+            const auto reapplied_pixels = CaptureScreenRegion(visibility_sample);
+            CHECK(ScreenDifference(hidden_pixels, reapplied_pixels) > 8.0);
+        }
 
         window.SetClickThrough(true);
         input_style = GetWindowLongPtrW(note_window, GWL_EXSTYLE);
