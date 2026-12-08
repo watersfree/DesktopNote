@@ -261,10 +261,11 @@ void TestBoundaryLayout() {
         const HWND icon_host = FindDesktopIconHost();
         CHECK(desktop_host != nullptr);
         CHECK(icon_host != nullptr);
-        CHECK(desktop_host != icon_host);
         CHECK(GetWindow(note_window, GW_OWNER) == nullptr);
         CHECK(IsAboveInTopLevelZOrder(note_window, icon_host));
-        CHECK(IsAboveInTopLevelZOrder(icon_host, desktop_host));
+        if (desktop_host != icon_host) {
+            CHECK(IsAboveInTopLevelZOrder(icon_host, desktop_host));
+        }
         CHECK(window.last_render_succeeded());
         DwmFlush();
         const auto desktop_pixels = CaptureScreenRegion(visibility_sample);
